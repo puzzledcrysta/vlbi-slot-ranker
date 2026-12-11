@@ -89,3 +89,40 @@ class StreamingBenchReport:
             "final_version": self.final_version,
             "bounded_memory_ok": self.bounded_memory_ok,
         }
+
+
+@dataclass(frozen=True)
+class ConcurrentRollbackStressReport:
+    """Concurrent commit/hold/re-claim/rollback stress metrics and guard verdicts.
+
+    The stress run must preserve the vault invariants under rollback pressure
+    (usable receipts always point at the live chain, holds follow the version in
+    effect, revoked batches never re-activate) while staying within the existing
+    elapsed-time and peak-memory envelopes.
+    """
+
+    workers: int
+    rounds: int
+    committed_count: int
+    held_count: int
+    revoked_commit_count: int
+    rebased_hold_count: int
+    rollback_count: int
+    conflict_count: int
+    reclaim_count: int
+    error_count: int
+    chain_integrity_ok: bool
+    state_integrity_ok: bool
+    revoked_reclaim_blocked: bool
+    elapsed_ms: float
+    peak_memory_kib: float
+    memory_limit_kib: float
+    elapsed_limit_ms: float
+    within_limits: bool
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["elapsed_ms"] = round(float(self.elapsed_ms), 3)
+        data["peak_memory_kib"] = round(float(self.peak_memory_kib), 2)
+        return data

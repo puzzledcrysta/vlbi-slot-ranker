@@ -10,6 +10,7 @@ from vlbi_slot_ranker.dish_ingest.contracts import (
 from vlbi_slot_ranker.dish_ingest.service import (
     DishIngestPipeline,
     canonical_slot_key,
+    compute_slot_payload_digest,
     make_stowed_pad_slot,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "IngestReport",
     "TaggedSlotRecord",
     "canonical_slot_key",
+    "compute_slot_payload_digest",
     "make_stowed_pad_slot",
 ]

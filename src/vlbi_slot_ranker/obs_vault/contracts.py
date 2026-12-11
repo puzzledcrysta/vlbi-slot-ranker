@@ -25,6 +25,17 @@ class OptimisticLockConflictError(RuntimeError):
         )
 
 
+class BatchPayloadMismatchError(RuntimeError):
+    """Raised when a known batch_id is resubmitted with altered slot payload."""
+
+    def __init__(self, batch_id: str) -> None:
+        self.batch_id = batch_id
+        super().__init__(
+            f"Batch '{batch_id}' was already recorded with a different slot payload; "
+            "same-number schedule changes are rejected, resubmit under a new batch_id."
+        )
+
+
 class VaultNotFoundError(KeyError):
     """Raised when a requested version or commit record does not exist."""
 
@@ -125,7 +136,14 @@ class RankerSnapshot:
 
 @dataclass(frozen=True)
 class CommitReceipt:
-    """Outcome of a schedule update or held batch log operation."""
+    """Outcome of a schedule update or held batch log operation.
+
+    ``status`` is the system-adjudicated usability of the batch: ``COMMITTED``
+    (schedule still in effect), ``HELD`` (blocked by reconciliation, governed
+    by the current version), or ``ROLLED_BACK`` (revoked by a rollback and not
+    re-activatable). ``active_version`` names the schedule version in effect at
+    the moment the receipt was issued or re-claimed.
+    """
 
     batch_id: str
     base_version: str
@@ -138,6 +156,7 @@ class CommitReceipt:
     digest_hex: str
     reconcile_summary: dict[str, Any] = field(default_factory=dict)
     committed_ts: int = 0
+    active_version: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -154,6 +173,8 @@ class RollbackReceipt:
     restored_quarantine_count: int
     snapshot_digest_hex: str
     rolled_back_ts: int
+    revoked_commit_count: int = 0
+    rebased_hold_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

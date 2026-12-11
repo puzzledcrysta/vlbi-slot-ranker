@@ -58,6 +58,26 @@ class TestArrayBench(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.suite.run_streaming_memory_bench(total_items=10, batches=0)
 
+    def test_concurrent_rollback_stress_preserves_invariants_within_limits(self) -> None:
+        report = self.suite.run_concurrent_rollback_stress(workers=8, rounds=20)
+        self.assertEqual(report.error_count, 0)
+        self.assertTrue(report.chain_integrity_ok)
+        self.assertTrue(report.state_integrity_ok)
+        self.assertTrue(report.revoked_reclaim_blocked)
+        self.assertGreater(report.rollback_count, 0)
+        self.assertGreater(report.reclaim_count, 0)
+        self.assertGreater(report.revoked_commit_count, 0)
+        self.assertTrue(report.within_limits)
+        self.assertLessEqual(report.peak_memory_kib, report.memory_limit_kib)
+        self.assertLessEqual(report.elapsed_ms, report.elapsed_limit_ms)
+        self.assertTrue(report.passed)
+
+    def test_concurrent_rollback_stress_invalid_args_raise_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            self.suite.run_concurrent_rollback_stress(workers=0, rounds=5)
+        with self.assertRaises(ValueError):
+            self.suite.run_concurrent_rollback_stress(workers=4, rounds=0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,16 +66,18 @@ def run_bench_payload(items: int, batches: int) -> dict[str, object]:
 
 
 def run_fault_replay_payload() -> tuple[int, dict[str, object]]:
-    """Execute 5-mode parity replay and rollback dirty-state replay."""
+    """Execute 5-mode parity replay, rollback dirty-state replay, and concurrency stress."""
     suite = ArrayBenchSuite()
     parity = suite.run_five_mode_parity_replay(count=64, seed=1113, top_k=8)
     fault = suite.run_fault_and_rollback_replay()
-    ok = parity.all_modes_bit_exact and parity.top_k_order_identical and fault.passed
+    stress = suite.run_concurrent_rollback_stress(workers=6, rounds=12)
+    ok = parity.all_modes_bit_exact and parity.top_k_order_identical and fault.passed and stress.passed
     payload: dict[str, object] = {
         "command": "fault-replay",
         "overall_passed": ok,
         "five_mode_parity": parity.to_dict(),
         "fault_and_rollback": fault.to_dict(),
+        "concurrent_rollback_stress": stress.to_dict(),
     }
     return (0 if ok else 1), payload
 

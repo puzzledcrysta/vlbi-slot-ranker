@@ -43,9 +43,9 @@ PYTHONPATH=src python3 -m vlbi_slot_ranker.cli serve --host 127.0.0.1 --port 184
 - `rfi_gate`：强射频干扰（RFI）台站离群检测、平滑降权与隔离裁决，以及有效基线台站数量门限仲裁。
 - `array_merge`：基于规范键顺序与精确有理累加的跨台站特征与排序梯度归约器，保障单条、微批、全窗、乱序与台站分片五种执行路径结果一致。
 - `window_rank`：排序梯度 L2 范数裁剪、逆时间学习率衰减更新，以及确定性平手裁决的观测台时 Top-K 分配。
-- `obs_vault`：基于 SQLite WAL 的排期权重版本库，维护版本快照、提交日志与 RFI 隔离记录，支持乐观锁校验、幂等提交与原子回滚隔离。
+- `obs_vault`：基于 SQLite WAL 的排期权重版本库，维护版本快照、提交日志与 RFI 隔离记录，支持乐观锁校验、负载指纹幂等（同号改动拒收）与原子回滚隔离（撤销批次单向转为 `ROLLED_BACK` 不再生效，暂挂批次重绑定至现行版本）。
 - `slot_reconcile`：更新前后台时排序得分核对摘要、跨台站漂移观测指标及异常批次提交阻断。
-- `array_bench`：五模式数值等价回放验证器、并发版本冲突与回滚脏态隔离回放以及基于 `tracemalloc` 的线性有界内存流式压测。
+- `array_bench`：五模式数值等价回放验证器、并发版本冲突与回滚脏态隔离回放、并发回滚压测（守住既有耗时与峰值内存上限）以及基于 `tracemalloc` 的线性有界内存流式压测。
 
 详细设计边界与数据协议见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。
 

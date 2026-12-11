@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import random
+import threading
 import time
 import tracemalloc
 from typing import Sequence
 
 from vlbi_slot_ranker.array_bench.contracts import (
+    ConcurrentRollbackStressReport,
     FaultReplayReport,
     FiveModeParityReport,
     ModeParitySnapshot,
@@ -17,8 +19,8 @@ from vlbi_slot_ranker.array_merge.service import ArrayMergeReducer
 from vlbi_slot_ranker.baseline_norm.service import BaselineNormalizer
 from vlbi_slot_ranker.dish_ingest.contracts import AntennaSlotCandidate, IngestPolicy
 from vlbi_slot_ranker.dish_ingest.service import DishIngestPipeline
-from vlbi_slot_ranker.obs_vault.contracts import OptimisticLockConflictError
-from vlbi_slot_ranker.obs_vault.service import ObsVaultStore
+from vlbi_slot_ranker.obs_vault.contracts import CalibrationAnchor, OptimisticLockConflictError
+from vlbi_slot_ranker.obs_vault.service import ObsVaultStore, compute_state_digest
 from vlbi_slot_ranker.rfi_gate.service import RfiGateArbiter
 from vlbi_slot_ranker.slot_reconcile.service import SlotReconcileCoordinator
 from vlbi_slot_ranker.window_rank.service import WindowRankEngine
@@ -174,6 +176,165 @@ class ArrayBenchSuite:
         return FaultReplayReport(
             lock_rejected, idempotent_ok, hold_ok, clean_rb, len(post_q), digest_ok,
             all((lock_rejected, idempotent_ok, hold_ok, clean_rb, digest_ok)),
+        )
+
+    def run_concurrent_rollback_stress(
+        self, *, workers: int = 8, rounds: int = 20,
+        memory_limit_kib: float = 32768.0, elapsed_limit_ms: float = 30000.0,
+    ) -> ConcurrentRollbackStressReport:
+        """Stress concurrent commits, holds, receipt re-claims, and rollbacks.
+
+        Worker threads hammer a single vault with interleaved schedule commits,
+        interference holds, disconnected-station receipt re-claims, and rollbacks.
+        Afterwards the vault invariants are verified: usable (COMMITTED) receipts
+        always resolve to the live version chain, HELD batches follow the version
+        in effect, revoked batches never re-activate, and the restored state
+        digest matches its snapshot — all within the given time/memory envelope.
+        """
+        if workers < 1 or rounds < 1:
+            raise ValueError("workers and rounds must be positive integers.")
+        vault = ObsVaultStore(":memory:")
+        calib = CalibrationAnchor()
+        stats = [{"commits": 0, "holds": 0, "rollbacks": 0, "reclaims": 0, "conflicts": 0} for _ in range(workers)]
+        errors: list[str] = []
+        registry: list[tuple[str, str]] = []
+        registry_lock = threading.Lock()
+
+        def _worker(idx: int) -> None:
+            rng = random.Random(91000 + idx)
+            local_batches: list[tuple[str, str]] = []
+            try:
+                for r in range(rounds):
+                    action = rng.random()
+                    if action < 0.45:
+                        digest = f"dg-w{idx}-r{r}"
+                        try:
+                            vault.commit_schedule_update(
+                                batch_id=f"stress-w{idx}-r{r}",
+                                expected_version=vault.get_active_version().version_id,
+                                new_weights=tuple(round(0.1 + 0.05 * rng.random(), 6) for _ in range(6)),
+                                new_bias=round(0.4 + 0.2 * rng.random(), 6),
+                                calibration=calib, new_quarantine=(),
+                                slot_count=12, valid_count=10, stowed_count=1,
+                                reconcile_summary={"parity_ok": True}, payload_digest=digest,
+                            )
+                            stats[idx]["commits"] += 1
+                            local_batches.append((f"stress-w{idx}-r{r}", digest))
+                        except OptimisticLockConflictError:
+                            stats[idx]["conflicts"] += 1
+                    elif action < 0.65:
+                        digest = f"dg-held-w{idx}-r{r}"
+                        vault.record_held_batch(
+                            batch_id=f"stress-held-w{idx}-r{r}",
+                            base_version=vault.get_active_version().version_id,
+                            slot_count=8, valid_count=0, stowed_count=2,
+                            digest_hex=f"held-{idx}-{r}",
+                            reconcile_summary={"hold_triggered": True}, payload_digest=digest,
+                        )
+                        stats[idx]["holds"] += 1
+                        local_batches.append((f"stress-held-w{idx}-r{r}", digest))
+                    elif action < 0.85:
+                        vault.rollback_to_version(rng.choice(vault.list_versions()).version_id)
+                        stats[idx]["rollbacks"] += 1
+                    elif local_batches:
+                        bid, dg = rng.choice(local_batches)
+                        receipt = vault.commit_schedule_update(
+                            batch_id=bid, expected_version=vault.get_active_version().version_id,
+                            new_weights=(0.99,) * 6, new_bias=0.99, calibration=calib,
+                            new_quarantine=(), slot_count=1, valid_count=1, stowed_count=0,
+                            reconcile_summary={"parity_ok": True}, payload_digest=dg,
+                        )
+                        assert receipt.idempotent_replay, f"re-claim of '{bid}' was not a replay"
+                        stats[idx]["reclaims"] += 1
+            except Exception as exc:  # collected into the report instead of raising in-thread
+                errors.append(f"worker {idx}: {type(exc).__name__}: {exc}")
+            finally:
+                with registry_lock:
+                    registry.extend(local_batches)
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        else:
+            tracemalloc.reset_peak()
+
+        start = time.perf_counter()
+        try:
+            threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(workers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            chain = set(vault.get_active_chain_version_ids())
+            logs = vault.list_commit_logs()
+            chain_ok = all(
+                (rec.status != "COMMITTED" or rec.result_version in chain)
+                and (rec.status != "HELD" or rec.base_version in chain)
+                for rec in logs
+            )
+
+            active = vault.get_active_version()
+            snap = vault.get_snapshot(active.version_id)
+            quar = vault.list_active_quarantine()
+            state_ok = (
+                active.weights == snap.weights
+                and active.bias == snap.bias
+                and active.calibration == snap.calibration
+                and compute_state_digest(active.weights, active.bias, active.calibration, quar) == snap.digest_hex
+            )
+
+            digest_by_batch = dict(registry)
+            revoked = [rec for rec in logs if rec.status == "ROLLED_BACK"]
+            reclaim_blocked = True
+            vers_before = len(vault.list_versions())
+            active_before = active.version_id
+            for rec in revoked:
+                receipt = vault.commit_schedule_update(
+                    batch_id=rec.batch_id, expected_version=active_before,
+                    new_weights=(0.5,) * 6, new_bias=0.5, calibration=calib,
+                    new_quarantine=(), slot_count=1, valid_count=1, stowed_count=0,
+                    reconcile_summary={"parity_ok": True},
+                    payload_digest=digest_by_batch.get(rec.batch_id, ""),
+                )
+                if not (receipt.idempotent_replay and receipt.status == "ROLLED_BACK"):
+                    reclaim_blocked = False
+            if vault.get_active_version().version_id != active_before or len(vault.list_versions()) != vers_before:
+                reclaim_blocked = False
+
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+            vault.close()
+
+        peak_kib = peak_bytes / 1024.0
+        within_limits = elapsed_ms <= elapsed_limit_ms and peak_kib <= memory_limit_kib
+        passed = chain_ok and state_ok and reclaim_blocked and not errors and within_limits
+        return ConcurrentRollbackStressReport(
+            workers=workers,
+            rounds=rounds,
+            committed_count=sum(1 for rec in logs if rec.status == "COMMITTED"),
+            held_count=sum(1 for rec in logs if rec.status == "HELD"),
+            revoked_commit_count=len(revoked),
+            rebased_hold_count=sum(
+                1 for rec in logs
+                if rec.status == "HELD" and "rollback_rebased_from" in rec.reconcile_summary
+            ),
+            rollback_count=sum(s["rollbacks"] for s in stats),
+            conflict_count=sum(s["conflicts"] for s in stats),
+            reclaim_count=sum(s["reclaims"] for s in stats),
+            error_count=len(errors),
+            chain_integrity_ok=chain_ok,
+            state_integrity_ok=state_ok,
+            revoked_reclaim_blocked=reclaim_blocked,
+            elapsed_ms=elapsed_ms,
+            peak_memory_kib=peak_kib,
+            memory_limit_kib=memory_limit_kib,
+            elapsed_limit_ms=elapsed_limit_ms,
+            within_limits=within_limits,
+            passed=passed,
         )
 
     def run_streaming_memory_bench(

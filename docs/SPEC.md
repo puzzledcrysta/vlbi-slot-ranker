@@ -29,8 +29,15 @@
 
 1. **`schedule_weight_versions`**：存储每次提交的排期权重向量、偏置、标定锚点 JSON、步数索引 `step_index`、父版本 `parent_version` 及活跃标记 `is_active`。
 2. **`ranker_snapshots`**：保存每个版本的完整不可变快照（权重、标定、RFI 隔离清单快照、校验摘要 `digest_hex`），供原子回滚使用。
-3. **`window_commit_log`**：以 `batch_id` 为唯一键记录已提交或被核对阻断（`COMMITTED` / `HELD` / `ROLLED_BACK`）的观测排期批次，实现严格幂等提交。
+3. **`window_commit_log`**：以 `batch_id` 为唯一键记录已提交或被核对阻断（`COMMITTED` / `HELD` / `ROLLED_BACK`）的观测排期批次，实现严格幂等提交。每行附带排期单负载指纹 `payload_digest`（对全部观测槽字段的顺序无关 SHA-256）；同号重传时指纹不一致即拒收（`BatchPayloadMismatchError`），指纹一致则按已裁定回执幂等重放，不产生任何状态变更。
 4. **`rfi_quarantine`**：按 `version_id` 与 `batch_id` 记录被隔离的强干扰台站槽位详情，回滚时严格按目标版本快照重建该表状态。
+
+### 3.1 回滚时的提交日志裁定
+
+回滚在与快照恢复相同的事务内对 `window_commit_log` 做单向裁定：
+
+- **撤销（`COMMITTED` → `ROLLED_BACK`）**：结果版本不在回滚后活跃链上的已提交批次被标记为 `ROLLED_BACK`。被撤销的排期绝不重新生效：断线台站重传旧单时按 `ROLLED_BACK` 回执幂等补领，回执携带当前生效版本号 `active_version`，不再创建新版本。
+- **暂挂跟随现行版本（`HELD` 重绑定）**：干扰暂挂批次在回滚后一律重绑定至现行版本（列与 `reconcile_json.base_version` 同步更新，并记录 `rollback_rebased_from` 审计字段）；若暂挂记录写入时调用方版本已失效（与回滚/并发提交相撞），落库前即重绑定至现行版本并保留 `original_base_version`。对账查询因此始终反映暂挂结果与现行版本。
 
 ## 4. 核对与阻断规则（`slot_reconcile`）
 
@@ -47,14 +54,14 @@
 
 - `demo`：在临时 SQLite WAL 库运行完整 VLBI 观测窗摄取、归一化、RFI 门控、归约、更新、核对与 Top-K 分配示例，输出 JSON 摘要。
 - `bench --items <N> --batches <B>`：流式压测引擎吞吐率、耗时与 `tracemalloc` 峰值内存。
-- `fault-replay`：执行五模式等价性模糊回放与并发乐观锁/幂等/回滚脏态隔离回放。
+- `fault-replay`：执行五模式等价性模糊回放、并发乐观锁/幂等/回滚脏态隔离回放，以及并发回滚压测（在既有耗时与峰值内存上限内校验提交链完整性、快照一致性与"撤销不重效"裁定）。
 - `serve --host <H> --port <P>`：启动多线程 HTTP JSON API 服务。
 
 ### HTTP 路由清单
 
 - `GET /healthz` → `200 OK`，返回 `status`、`active_version`、`step_index`。
 - `GET /routes` → `200 OK`，返回支持的所有方法与路径列表。
-- `POST /api/vlbi/slots` → 接收 `batch_id`、`expected_version`、`cutoff_ts`、`micro_batch_size`、`top_k`、`slots[]`，执行排期对齐更新并返回核对报告与 Top-K 分配。
+- `POST /api/vlbi/slots` → 接收 `batch_id`、`expected_version`、`cutoff_ts`、`micro_batch_size`、`top_k`、`slots[]`，执行排期对齐更新并返回核对报告与 Top-K 分配。乐观锁版本冲突返回 `409 optimistic_lock_conflict`；同号更换观测槽（负载指纹不一致）返回 `409 batch_payload_mismatch`；回滚后重传已撤销批次返回 `200` 且回执 `status=ROLLED_BACK`（不重新生效），回执中 `active_version` 为当前生效版本。
 - `GET /api/vlbi/versions` → 返回全部版本历史与当前活跃版本。
-- `POST /api/vlbi/rollback` → 接收 `target_version`，原子回滚并返回恢复后的快照与隔离区计数。
-- `GET /api/vlbi/reconcile` → 可选参数 `?batch_id=...`，返回最近或指定批次的核对摘要与漂移指标。
+- `POST /api/vlbi/rollback` → 接收 `target_version`，原子回滚并返回恢复后的快照与隔离区计数，以及本次撤销的提交数 `revoked_commit_count` 与重绑定的暂挂数 `rebased_hold_count`。
+- `GET /api/vlbi/reconcile` → 可选参数 `?batch_id=...`，返回最近或指定批次的核对摘要与漂移指标，并附当前生效版本 `active_version`；暂挂批次返回的 `base_version` 为现行版本。

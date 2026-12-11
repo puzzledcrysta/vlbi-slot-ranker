@@ -11,7 +11,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from vlbi_slot_ranker.dish_ingest.contracts import AntennaSlotCandidate
-from vlbi_slot_ranker.obs_vault.contracts import OptimisticLockConflictError, VaultNotFoundError
+from vlbi_slot_ranker.obs_vault.contracts import (
+    BatchPayloadMismatchError,
+    OptimisticLockConflictError,
+    VaultNotFoundError,
+)
 from vlbi_slot_ranker.obs_vault.service import ObsVaultStore
 from vlbi_slot_ranker.slot_reconcile.service import SlotReconcileCoordinator
 
@@ -99,6 +103,10 @@ class VlbiApiApplication:
                 "error": "optimistic_lock_conflict", "expected_version": exc.expected_version,
                 "actual_version": exc.actual_version, "message": str(exc),
             }
+        except BatchPayloadMismatchError as exc:
+            return HTTPStatus.CONFLICT.value, {
+                "error": "batch_payload_mismatch", "batch_id": exc.batch_id, "message": str(exc),
+            }
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST.value, {"error": str(exc)}
         return HTTPStatus.OK.value, result.to_dict()
@@ -127,7 +135,8 @@ class VlbiApiApplication:
             return HTTPStatus.NOT_FOUND.value, {"error": "reconcile_record_not_found", "batch_id": batch_id}
         return HTTPStatus.OK.value, {
             "batch_id": receipt.batch_id, "status": receipt.status, "base_version": receipt.base_version,
-            "result_version": receipt.result_version, "reconcile": receipt.reconcile_summary,
+            "result_version": receipt.result_version, "active_version": receipt.active_version,
+            "reconcile": receipt.reconcile_summary,
         }
 
 

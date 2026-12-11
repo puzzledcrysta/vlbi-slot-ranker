@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from vlbi_slot_ranker.obs_vault import (
+    BatchPayloadMismatchError,
     CalibrationAnchor,
     ObsVaultStore,
     OptimisticLockConflictError,
@@ -103,6 +104,92 @@ class TestObsVault(unittest.TestCase):
     def test_rollback_unknown_version_raises_not_found(self) -> None:
         with self.assertRaises(VaultNotFoundError):
             self.vault.rollback_to_version("v9999")
+
+    def _commit(self, batch_id: str, expected: str, digest: str, weights=(0.4, 0.25, 0.15, 0.1, 0.06, 0.04)):
+        return self.vault.commit_schedule_update(
+            batch_id=batch_id, expected_version=expected, new_weights=weights, new_bias=0.55,
+            calibration=CalibrationAnchor(), new_quarantine=[], slot_count=6, valid_count=6,
+            stowed_count=0, reconcile_summary={"parity_ok": True}, payload_digest=digest,
+        )
+
+    def test_rollback_revokes_commits_and_rebases_held_batches(self) -> None:
+        self._commit("b1", "v0000", "dg-b1")
+        self._commit("b2", "v0001", "dg-b2")
+        self.vault.record_held_batch(
+            batch_id="h1", base_version="v0002", slot_count=4, valid_count=0, stowed_count=1,
+            digest_hex="hold", reconcile_summary={"hold_triggered": True, "base_version": "v0002"},
+            payload_digest="dg-h1",
+        )
+        rb = self.vault.rollback_to_version("v0000")
+        self.assertEqual((rb.revoked_commit_count, rb.rebased_hold_count), (2, 1))
+
+        logs = {r.batch_id: r for r in self.vault.list_commit_logs()}
+        self.assertEqual(logs["b1"].status, "ROLLED_BACK")
+        self.assertEqual(logs["b2"].status, "ROLLED_BACK")
+        # Held batch follows the version now in effect, not the revoked one.
+        self.assertEqual((logs["h1"].status, logs["h1"].base_version, logs["h1"].result_version), ("HELD", "v0000", "v0000"))
+        self.assertEqual(logs["h1"].reconcile_summary["base_version"], "v0000")
+        self.assertEqual(logs["h1"].reconcile_summary["rollback_rebased_from"], "v0002")
+        self.assertEqual(self.vault.get_active_chain_version_ids(), ("v0000",))
+
+        # A later commit creates a fresh version; revoked batches stay revoked.
+        self._commit("b3", "v0000", "dg-b3")
+        self.assertEqual(self.vault.get_active_version().version_id, "v0003")
+        logs2 = {r.batch_id: r for r in self.vault.list_commit_logs()}
+        self.assertEqual(logs2["b1"].status, "ROLLED_BACK")
+        self.assertEqual(logs2["b3"].status, "COMMITTED")
+        self.assertEqual(logs2["b3"].active_version, "v0003")
+
+    def test_reclaimed_revoked_batch_never_reactivates(self) -> None:
+        self._commit("b1", "v0000", "dg-b1")
+        self.vault.rollback_to_version("v0000")
+        receipt = self._commit("b1", "v0000", "dg-b1")
+        self.assertEqual(receipt.status, "ROLLED_BACK")
+        self.assertTrue(receipt.idempotent_replay)
+        self.assertEqual(receipt.active_version, "v0000")
+        # No new version was created and the active version is untouched.
+        self.assertEqual(self.vault.get_active_version().version_id, "v0000")
+        self.assertEqual(len(self.vault.list_versions()), 2)
+
+    def test_same_number_changed_payload_rejected(self) -> None:
+        self._commit("b1", "v0000", "dg-b1")
+        with self.assertRaises(BatchPayloadMismatchError) as ctx:
+            self._commit("b1", "v0001", "dg-b1-CHANGED")
+        self.assertEqual(ctx.exception.batch_id, "b1")
+        # Identical retransmission still replays idempotently.
+        replay = self._commit("b1", "v0001", "dg-b1")
+        self.assertTrue(replay.idempotent_replay)
+        self.assertEqual(replay.status, "COMMITTED")
+
+        self.vault.record_held_batch(
+            batch_id="h1", base_version="v0001", slot_count=4, valid_count=0, stowed_count=1,
+            digest_hex="hold", reconcile_summary={"hold_triggered": True}, payload_digest="dg-h1",
+        )
+        with self.assertRaises(BatchPayloadMismatchError):
+            self.vault.record_held_batch(
+                batch_id="h1", base_version="v0001", slot_count=4, valid_count=0, stowed_count=1,
+                digest_hex="hold", reconcile_summary={"hold_triggered": True}, payload_digest="dg-h1-CHANGED",
+            )
+
+    def test_held_batch_follows_current_version_after_rollback(self) -> None:
+        self._commit("b1", "v0000", "dg-b1")
+        self.vault.record_held_batch(
+            batch_id="h1", base_version="v0001", slot_count=4, valid_count=0, stowed_count=1,
+            digest_hex="hold", reconcile_summary={"hold_triggered": True, "base_version": "v0001"},
+            payload_digest="dg-h1",
+        )
+        self.vault.rollback_to_version("v0000")
+        fetched = self.vault.get_commit_log("h1")
+        self.assertIsNotNone(fetched)
+        assert fetched is not None
+        self.assertEqual((fetched.status, fetched.base_version, fetched.active_version), ("HELD", "v0000", "v0000"))
+        # Re-claiming the held batch replays the hold against the current version.
+        reclaim = self.vault.record_held_batch(
+            batch_id="h1", base_version="v0000", slot_count=4, valid_count=0, stowed_count=1,
+            digest_hex="hold", reconcile_summary={"hold_triggered": True}, payload_digest="dg-h1",
+        )
+        self.assertEqual((reclaim.status, reclaim.base_version, reclaim.active_version), ("HELD", "v0000", "v0000"))
+        self.assertTrue(reclaim.idempotent_replay)
 
     def test_file_backed_sqlite_wal_persists_across_reopen(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

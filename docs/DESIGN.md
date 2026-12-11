@@ -34,14 +34,14 @@ Level 5:                     array_bench
 
 ### 各子包职责
 
-- `obs_vault`：SQLite WAL 版本库，管理 `schedule_weight_versions`、`ranker_snapshots`、`window_commit_log` 与 `rfi_quarantine` 四张核心表，提供版本读取、乐观锁提交、批次幂等去重与快照原子回滚。
+- `obs_vault`：SQLite WAL 版本库，管理 `schedule_weight_versions`、`ranker_snapshots`、`window_commit_log` 与 `rfi_quarantine` 四张核心表，提供版本读取、乐观锁提交、批次幂等去重与快照原子回滚。排期批次按负载指纹（`payload_digest`）幂等：同号改动拒收，同负载重传幂等重放；回滚在同一事务内裁定提交日志——结果版本脱离活跃链的批次单向转为 `ROLLED_BACK`（撤销的排期不再生效，断线台站仅可补领带现行版本号的回执），干扰暂挂批次重绑定至现行版本，保证回执与对账始终反映暂挂结果与现行版本。
 - `dish_ingest`：候选台时帧切片、固定宽度收镜填充槽位标记、未来窗口截止时间戳过滤（`window_ts <= cutoff_ts`）、按台站分片以及规范键排序。
 - `baseline_norm`：读取活跃版本标定参数，使用规范基准枢轴平移两遍法计算有效特征统计，隔离气象哨兵与收镜槽位，并对常量特征施加零方差保护。
 - `rfi_gate`：结合 RFI 占比阈值与系统温度中位数绝对偏差（MAD）进行离群评估，输出平滑衰减系数与隔离裁决，并仲裁提案可用基线台站数下限。
 - `array_merge`：使用精确二进制有理数累加器（基于 `fractions.Fraction.from_float`，分母保持 2 的幂次）汇总特征矩、加权平方误差损失与特征梯度，使五种执行形态产生逐位等价的归约结果。
 - `window_rank`：施加 L2 正则、全局梯度范数裁剪与逆时间学习率衰减生成下一版本权重，并对候选台时执行确定性平手裁决（`(-score, proposal_id, station_code, window_ts)`）的 Top-K 分配。
 - `slot_reconcile`：串联一次完整的版本绑定调度更新，同步执行规范参考归约比对、漂移摘要计算，并在发现数值漂移超限、权重异常跳变或 RFI 隔离比例过高时阻断落盘。
-- `array_bench`：提供五模式等价性随机回放、并发冲突与回滚脏态隔离回放以及基于 `tracemalloc` 的线性内存流式基准测试。
+- `array_bench`：提供五模式等价性随机回放、并发冲突与回滚脏态隔离回放、并发回滚压测（多线程提交/暂挂/补领/回滚下校验链完整性与快照一致性，并守住既有耗时与峰值内存上限）以及基于 `tracemalloc` 的线性内存流式基准测试。
 
 ## 3. 演进扩展切口（Phase-2 Seams）
 

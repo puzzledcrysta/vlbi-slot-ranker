@@ -1,6 +1,7 @@
 """Public exports for VLBI 5-mode parity fuzzer, fault replay, and memory benchmark."""
 
 from vlbi_slot_ranker.array_bench.contracts import (
+    ConcurrentRollbackStressReport,
     FaultReplayReport,
     FiveModeParityReport,
     ModeParitySnapshot,
@@ -15,6 +16,7 @@ from vlbi_slot_ranker.array_bench.service import (
 __all__ = [
     "VLBI_STATIONS",
     "ArrayBenchSuite",
+    "ConcurrentRollbackStressReport",
     "FaultReplayReport",
     "FiveModeParityReport",
     "ModeParitySnapshot",

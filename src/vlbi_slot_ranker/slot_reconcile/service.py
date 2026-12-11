@@ -13,7 +13,7 @@ from vlbi_slot_ranker.array_merge.service import ArrayMergeReducer
 from vlbi_slot_ranker.baseline_norm.contracts import NormalizedSlotFeature
 from vlbi_slot_ranker.baseline_norm.service import BaselineNormalizer
 from vlbi_slot_ranker.dish_ingest.contracts import AntennaSlotCandidate, IngestPolicy
-from vlbi_slot_ranker.dish_ingest.service import DishIngestPipeline
+from vlbi_slot_ranker.dish_ingest.service import DishIngestPipeline, compute_slot_payload_digest
 from vlbi_slot_ranker.obs_vault.contracts import CommitReceipt, QuarantineRecord, WeightVersionRecord
 from vlbi_slot_ranker.obs_vault.service import ObsVaultStore
 from vlbi_slot_ranker.rfi_gate.contracts import RfiGatePolicy
@@ -184,12 +184,14 @@ class SlotReconcileCoordinator:
         rank_w, rank_b = active_ver.weights, active_ver.bias
         if commit:
             now_ts = int(time.time())
+            payload_digest = compute_slot_payload_digest(candidates)
             if reconcile_report.hold_triggered:
                 commit_receipt = self._vault.record_held_batch(
                     batch_id=batch_id, base_version=active_ver.version_id,
                     slot_count=ingest_report.total_received, valid_count=cand_reduced.active_count,
                     stowed_count=ingest_report.stowed_masked, digest_hex=reconcile_report.reconcile_digest,
                     reconcile_summary=reconcile_report.to_dict(), commit_ts=now_ts,
+                    payload_digest=payload_digest,
                 )
             else:
                 q_rows = [
@@ -204,8 +206,15 @@ class SlotReconcileCoordinator:
                     slot_count=ingest_report.total_received, valid_count=cand_reduced.active_count,
                     stowed_count=ingest_report.stowed_masked, reconcile_summary=reconcile_report.to_dict(),
                     note=f"{execution_mode} VLBI slot schedule update", commit_ts=now_ts,
+                    payload_digest=payload_digest,
                 )
+            if commit_receipt.status == "COMMITTED" and not commit_receipt.idempotent_replay:
                 rank_w, rank_b = cand_update.updated_weights, cand_update.updated_bias
+            else:
+                # Re-claimed, held, or rolled-back batches must not surface stale or
+                # uncommitted schedules: rank the receipt against the version now in effect.
+                current_ver = self._vault.get_active_version()
+                rank_w, rank_b = current_ver.weights, current_ver.bias
         elif not reconcile_report.hold_triggered:
             rank_w, rank_b = cand_update.updated_weights, cand_update.updated_bias
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import defaultdict
 from typing import Iterable, Sequence
@@ -18,6 +20,34 @@ from vlbi_slot_ranker.dish_ingest.contracts import (
 def canonical_slot_key(slot: AntennaSlotCandidate, ordinal: int = 0) -> tuple[str, str, int, int]:
     """Build deterministic canonical ordering key for a VLBI slot candidate."""
     return (slot.proposal_id, slot.station_code.upper(), int(slot.window_ts), int(ordinal))
+
+
+def compute_slot_payload_digest(candidates: Sequence[AntennaSlotCandidate]) -> str:
+    """Compute an order-independent SHA-256 fingerprint of a schedule batch payload.
+
+    Every slot field contributes, so any altered observation slot under the same
+    batch number is detected; arrival order does not affect the fingerprint,
+    matching the order-invariant exact reduction semantics of the pipeline.
+    """
+    items = [
+        (
+            slot.proposal_id,
+            slot.station_code.upper(),
+            int(slot.window_ts),
+            repr(float(slot.elevation_deg)),
+            repr(float(slot.uv_coverage_idx)),
+            repr(float(slot.pwv_mm)),
+            repr(float(slot.system_temp_k)),
+            repr(float(slot.slew_seconds)),
+            repr(float(slot.rfi_occupancy_pct)),
+            repr(float(slot.science_merit_score)),
+            repr(float(slot.station_weight)),
+            bool(slot.is_stowed_slot),
+        )
+        for slot in candidates
+    ]
+    encoded = json.dumps(sorted(items), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def make_stowed_pad_slot(frame_index: int, pad_ordinal: int, window_ts: int) -> AntennaSlotCandidate:

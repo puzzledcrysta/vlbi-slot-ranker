@@ -98,6 +98,82 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(body["error"], "optimistic_lock_conflict")
         self.assertEqual(body["actual_version"], "v0001")
 
+    def test_reclaim_after_rollback_returns_rolled_back_receipt(self) -> None:
+        slots = [s.to_dict() for s in generate_vlbi_schedule_window(count=20, seed=88, cutoff_ts=1760003600)]
+        s1, b1 = self.app.dispatch(
+            "POST", "/api/vlbi/slots",
+            body={"batch_id": "api-rb-1", "cutoff_ts": 1760003600, "slots": slots},
+        )
+        self.assertEqual((s1, b1["commit"]["status"]), (200, "COMMITTED"))
+        rb_status, _ = self.app.dispatch("POST", "/api/vlbi/rollback", body={"target_version": "v0000"})
+        self.assertEqual(rb_status, 200)
+
+        # Disconnected station retransmits the old order after the rollback.
+        s2, b2 = self.app.dispatch(
+            "POST", "/api/vlbi/slots",
+            body={"batch_id": "api-rb-1", "cutoff_ts": 1760003600, "slots": slots},
+        )
+        self.assertEqual(s2, 200)
+        self.assertEqual(b2["commit"]["status"], "ROLLED_BACK")
+        self.assertTrue(b2["commit"]["idempotent_replay"])
+        self.assertEqual(b2["commit"]["active_version"], "v0000")
+        self.assertEqual(self.vault.get_active_version().version_id, "v0000")
+
+        rec_status, rec_body = self.app.dispatch("GET", "/api/vlbi/reconcile?batch_id=api-rb-1")
+        self.assertEqual(rec_status, 200)
+        self.assertEqual(rec_body["status"], "ROLLED_BACK")
+        self.assertEqual(rec_body["active_version"], "v0000")
+
+    def test_same_number_changed_slots_returns_409(self) -> None:
+        slots = [s.to_dict() for s in generate_vlbi_schedule_window(count=16, seed=99, cutoff_ts=1760003600)]
+        s1, _ = self.app.dispatch(
+            "POST", "/api/vlbi/slots",
+            body={"batch_id": "api-same-1", "cutoff_ts": 1760003600, "slots": slots},
+        )
+        self.assertEqual(s1, 200)
+        changed = [dict(s) for s in slots]
+        changed[0]["elevation_deg"] = 12.5
+        s2, b2 = self.app.dispatch(
+            "POST", "/api/vlbi/slots",
+            body={"batch_id": "api-same-1", "cutoff_ts": 1760003600, "slots": changed},
+        )
+        self.assertEqual(s2, 409)
+        self.assertEqual(b2["error"], "batch_payload_mismatch")
+        self.assertEqual(b2["batch_id"], "api-same-1")
+
+    def test_reconcile_reflects_held_rebase_after_rollback(self) -> None:
+        ok_slots = [s.to_dict() for s in generate_vlbi_schedule_window(count=16, seed=55, cutoff_ts=1760003600)]
+        self.app.dispatch(
+            "POST", "/api/vlbi/slots",
+            body={"batch_id": "api-normal", "cutoff_ts": 1760003600, "slots": ok_slots},
+        )
+        storm = [
+            {
+                "proposal_id": f"VLBI-STORM-{i:02d}", "station_code": ["ALMA", "IRAM", "JCMT", "SPT"][i % 4],
+                "elevation_deg": 45.0 + i, "uv_coverage_idx": 0.72, "pwv_mm": 2.4,
+                "system_temp_k": 140.0 + i, "slew_seconds": 45.0, "rfi_occupancy_pct": 91.0,
+                "science_merit_score": 0.8, "station_weight": 1.0, "is_stowed_slot": False,
+                "window_ts": 1760001000 + i * 60,
+            }
+            for i in range(6)
+        ]
+        s_held, b_held = self.app.dispatch(
+            "POST", "/api/vlbi/slots",
+            body={"batch_id": "api-storm", "cutoff_ts": 1760003600, "slots": storm},
+        )
+        self.assertEqual((s_held, b_held["commit"]["status"]), (200, "HELD"))
+        self.assertEqual(b_held["commit"]["base_version"], "v0001")
+
+        self.app.dispatch("POST", "/api/vlbi/rollback", body={"target_version": "v0000"})
+        rec_status, rec_body = self.app.dispatch("GET", "/api/vlbi/reconcile?batch_id=api-storm")
+        self.assertEqual(rec_status, 200)
+        # The interference hold follows the version now in effect, not the revoked one.
+        self.assertEqual(rec_body["status"], "HELD")
+        self.assertEqual(rec_body["base_version"], "v0000")
+        self.assertEqual(rec_body["active_version"], "v0000")
+        self.assertEqual(rec_body["reconcile"]["base_version"], "v0000")
+        self.assertEqual(rec_body["reconcile"]["rollback_rebased_from"], "v0001")
+
     def test_validation_and_not_found_error_responses(self) -> None:
         s1, _ = self.app.dispatch("POST", "/api/vlbi/slots", body={"batch_id": "", "slots": []})
         self.assertEqual(s1, 400)
