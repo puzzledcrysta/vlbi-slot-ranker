@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    container_name: vlbi-slot-ranker
+    ports:
+      - "18492:18492"
+    environment:
+      PYTHONPATH: /app/src
+      VLBI_DB_PATH: /app/data/obs_vault.sqlite3
+      VLBI_HOST: 0.0.0.0
+      VLBI_PORT: 18492
+    restart: unless-stopped

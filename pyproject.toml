@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vlbi-slot-ranker"
+version = "0.1.0"
+description = "Deterministic multi-station VLBI antenna observation time-slot micro-batch aggregation and ranking engine"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start-directory = "tests"
+pattern = "test_*.py"
